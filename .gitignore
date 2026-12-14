@@ -3,3 +3,6 @@ lib/
 .artifacts/
 .env
 coverage/
+
+# Python bytecode from local checks
+__pycache__/

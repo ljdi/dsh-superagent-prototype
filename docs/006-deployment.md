@@ -114,12 +114,16 @@ scripts/dsh-superagent status
 
 | Code | Meaning |
 | --- | --- |
-| 0 | The service runs normally |
+| 0 | The service runs normally, or it answers the health URL while refusing the probe's credential (see below) |
 | 1 | It does not run, runs twice, does not answer, or its runtime reports an error; a restart may fix it |
 | 2 | It runs, but a part other than the runtime, such as a Source or a Policy sync (`sync:<source id>`), reports an error; a restart does not fix it |
 | 3 | It runs and waits for setup; a restart does not fix it |
 
 A Source that is still starting counts as normal operation. So does a Feishu bot that setup could not check.
+
+The probe judges health only by explicit failure: a refused credential (HTTP 401/403) means the service answers and the probe lacks a session, so it is not a fault, it is not retried, and it restarts nothing; the JSON under `status` names the verdict as `"probe": "unauthorized"`. A connection error, a timeout or a server error (5xx) is a fault and does not count as health.
+
+Recovery is capped so a condition a restart cannot fix stops instead of looping: `start` records each launch under `control/profiles/<profile>/launches`, and after three launches within ten minutes the next `start` exits 3 with `Refusing to launch` until a person passes `--force`. A deliberate `stop` clears the ledger.
 
 `status` returns failed parts and their details under `errors`, and setup requirements under `setup`. `start` and `restart` print those problems as lines; they exit 1 if the service never comes up. Only an intentional `stop` pauses automatic recovery.
 
@@ -266,6 +270,10 @@ Setup problems appear on the overview with a link to the fix, in the panel's lan
 | `status` exits 2 | A part reports an error, which a restart does not fix: `errors` names each part, as listed under Management API, with its detail; each part clears its own entry once it works again |
 | `status` exits 3 | Setup waits: `setup` says what is missing, and the overview links to the setting that fixes it |
 | `status` exits 1 | The service does not run, runs twice, does not answer, or its runtime reports an error; the output and the newest log say which |
+| `status` prints `"probe": "unauthorized"` | DSH 0.3 authenticates every route, so the probe has no session. The service is healthy and nothing restarted; refresh the probe's token from the newest log, or leave it, it is not a fault |
+| `Refusing to launch: 3 launches within 10 minutes` | The recovery cap. Read the newest log, fix the cause, then run `start --force` |
+| `status` prints `"pids": []` while the service runs | Node 24 names the process `node-MainThread`, which the script now accepts; before that fix it saw no process, reported exit 1 and every monitor restarted a healthy service |
+| The unit restarts forever every ~100 seconds | A start exits 1 (usually the health probe never reached ready), so `Restart=on-failure` retries. Add `StartLimitIntervalSec=600` and `StartLimitBurst=3` under `[Unit]` so systemd stops after three attempts, and read the newest log |
 | `… timed out after 90 s`, `… was stopped by …`, `… exited with code …` or `… could not run: …` | A CLI failed without printing why; run the named program by hand as the operator's user to see its own message |
 | The panel says dsh-superagent is not answering | It is restarting, or did not start because of its configuration; the DeepSeek Harness log names the cause |
 | `dsh-superagent configuration has keys it does not use` (log) | Remove the named keys; the message says where each value lives now |

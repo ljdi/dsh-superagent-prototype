@@ -63,14 +63,19 @@ def ps(*options, check=False):
             yield int(parts[0]), parts[1], parts[2].split()
 
 
+def service_process(name):
+    """Return whether a `ps` command name is a Node or DSH service process; Node 24 names its main thread `node-MainThread`."""
+    return name in ('node', 'dsh') or name.startswith('node')
+
+
 def running(pid, profile):
     """Return whether `pid` is currently running the DSH service for `profile` (`ps -p` returns nothing once exited)."""
-    return any(found == pid and name in ('node', 'dsh') and serves(args, profile) for found, name, args in ps('-p', str(pid)))
+    return any(found == pid and service_process(name) and serves(args, profile) for found, name, args in ps('-p', str(pid)))
 
 
 def processes(profile):
     """Return PIDs of all running DSH service processes for `profile`, including instances started outside this script and the recorded `service.pid` while still running."""
-    found = [pid for pid, name, args in ps('-ax', check=True) if name in ('node', 'dsh') and serves(args, profile)]
+    found = [pid for pid, name, args in ps('-ax', check=True) if service_process(name) and serves(args, profile)]
     try:
         pid = int((control(profile) / 'service.pid').read_text())
     except (OSError, ValueError):
@@ -78,8 +83,14 @@ def processes(profile):
     return found + [pid] if pid not in found and running(pid, profile) else found
 
 
-def state(url):
-    """Fetch health and setup status from the management API, or return None if unreachable."""
+# A refused credential says nothing about the service: DSH 0.3 authenticates every route, so an
+# unauthenticated probe gets 401/403 while the service is perfectly healthy. Only a connection
+# error, a timeout or a server error is a fault; a refusal must neither be retried nor restart anything.
+AUTH_STATUS = (401, 403)
+
+
+def probe(url):
+    """Return `(kind, current)` for the management API: `ready`, `unauthorized` or `unreachable`."""
     request = urllib.request.Request(url.rstrip('/') + '/orchestrator/api/state',
                                      headers={'x-orchestrator-request': '1'})
     try:
@@ -88,11 +99,18 @@ def state(url):
         # Keys omitted by another version read as empty so the service is not mistaken for unreachable.
         health, setup = value.get('health') or {}, value.get('setup') or {}
         entries = {name: entry if isinstance(entry, dict) else {} for name, entry in health.items()}
-        return {'health': {name: entry.get('state') for name, entry in entries.items()},
-                'errors': {name: str(entry.get('detail', '')) for name, entry in entries.items() if entry.get('state') == 'error'},
-                'setup': setup.get('problem'), 'feishu': setup.get('feishuProblem')}
+        return 'ready', {'health': {name: entry.get('state') for name, entry in entries.items()},
+                         'errors': {name: str(entry.get('detail', '')) for name, entry in entries.items() if entry.get('state') == 'error'},
+                         'setup': setup.get('problem'), 'feishu': setup.get('feishuProblem')}
+    except urllib.error.HTTPError as error:
+        return ('unauthorized' if error.code in AUTH_STATUS else 'unreachable'), None
     except (OSError, ValueError, AttributeError):
-        return None
+        return 'unreachable', None
+
+
+def state(url):
+    """Fetch health and setup status from the management API, or return None when unreachable or refused."""
+    return probe(url)[1]
 
 
 PART_ERROR = 2
@@ -109,9 +127,14 @@ def part_errors(current):
     return {name: detail for name, detail in sorted(current['errors'].items()) if name != 'runtime'}
 
 
-def outcome(pids, current):
-    """Compute the CLI exit code from running PIDs and management API state."""
-    if len(pids) != 1 or not runtime_up(current):
+def outcome(pids, current, kind='ready'):
+    """Compute the CLI exit code from running PIDs, the probe's verdict and the management API state."""
+    if len(pids) != 1:
+        return 1
+    if kind == 'unauthorized':
+        # The service answers and refuses the probe: a credential problem in the probe, not a fault.
+        return 0
+    if not runtime_up(current):
         return 1
     if current['setup']:
         return SETUP_WAITS
@@ -121,12 +144,15 @@ def outcome(pids, current):
 
 def status(args):
     pids = processes(args.profile)
-    current = state(args.url) if pids else None
-    print(json.dumps({'pids': pids, 'cwd': str(ROOT), 'url': args.url,
+    kind, current = probe(args.url) if pids else ('absent', None)
+    print(json.dumps({'pids': pids, 'cwd': str(ROOT), 'url': args.url, 'probe': kind,
                       'manually_stopped': stopped(args.profile), 'health': current and current['health'],
                       'errors': current and current['errors'], 'setup': current and current['setup'],
                       'feishu': current and current['feishu']}, ensure_ascii=False, indent=2))
-    return outcome(pids, current)
+    if kind == 'unauthorized':
+        print('The health URL refused the probe (HTTP 401/403); the service answers, so this is no fault '
+              'and nothing was restarted.', file=sys.stderr)
+    return outcome(pids, current, kind)
 
 
 def stop(args, intentional=True):
@@ -145,6 +171,7 @@ def stop(args, intentional=True):
             raise RuntimeError('Graceful stop timed out; no forced kill was sent. Check status.')
         time.sleep(0.5)
     (control(args.profile) / 'service.pid').unlink(missing_ok=True)
+    (control(args.profile) / 'launches').unlink(missing_ok=True)
     print('dsh-superagent stopped. Automatic recovery is paused until start/restart.' if intentional else 'dsh-superagent stopped.')
 
 
@@ -154,6 +181,26 @@ def prune_logs(profile):
     logs = sorted((path for path in ARTIFACTS.iterdir() if name.fullmatch(path.name)), key=lambda path: path.stat().st_mtime)
     for path in logs[:-KEEP_LOGS]:
         path.unlink(missing_ok=True)
+
+
+RESTART_WINDOW = 600.0
+RESTART_CAP = 3
+
+
+def launches(profile):
+    """Return the launch timestamps still inside the recovery window."""
+    try:
+        stamps = [float(line) for line in (control(profile) / 'launches').read_text().split()]
+    except (OSError, ValueError):
+        return []
+    now = time.time()
+    return [stamp for stamp in stamps if now - stamp < RESTART_WINDOW]
+
+
+def record_launch(profile):
+    """Record one launch so a restart loop stops at `RESTART_CAP` inside `RESTART_WINDOW`."""
+    stamps = [f'{stamp:.0f}' for stamp in launches(profile)] + [f'{time.time():.0f}']
+    (control(profile) / 'launches').write_text('\n'.join(stamps) + '\n')
 
 
 def start(args):
@@ -167,8 +214,14 @@ def start(args):
             raise RuntimeError('Both dsh and tmux must be on PATH.')
         exists = subprocess.run(['tmux', 'has-session', '-t', '=' + session],
                                 capture_output=True).returncode == 0
-        if state(args.url) is not None:
+        if probe(args.url)[0] in ('ready', 'unauthorized'):
             raise RuntimeError('An existing orchestrator answers at this URL; refusing duplicate startup.')
+        recent = launches(args.profile)
+        if len(recent) >= RESTART_CAP and not args.force:
+            print(f'Refusing to launch: {len(recent)} launches within {int(RESTART_WINDOW // 60)} minutes. '
+                  'Automatic recovery stops here; read the newest log, fix the cause, then rerun with --force.',
+                  file=sys.stderr)
+            return SETUP_WAITS
         stamp = time.strftime('%Y%m%d-%H%M%S')
         log = ARTIFACTS / f'dsh-superagent-{args.profile}-{stamp}-{os.getpid()}.log'
         log.touch()
@@ -182,6 +235,7 @@ def start(args):
                               check=True, capture_output=True, text=True).stdout.strip()
         if pane.isdigit():
             (control(args.profile) / 'service.pid').write_text(pane + '\n')
+        record_launch(args.profile)
         print('Log: ' + str(log), flush=True)
     else:
         (control(args.profile) / 'service.pid').write_text(f'{pids[0]}\n')
@@ -189,7 +243,12 @@ def start(args):
     (control(args.profile) / 'manually-stopped').unlink(missing_ok=True)
     deadline = time.monotonic() + args.timeout
     while time.monotonic() < deadline:
-        current = state(args.url)
+        kind, current = probe(args.url)
+        if kind == 'unauthorized' and processes(args.profile):
+            print('dsh-superagent answers the health URL but refused the probe (HTTP 401/403). That is a probe '
+                  'credential problem, not a startup failure: the process was left running and nothing restarted.',
+                  file=sys.stderr)
+            return 0
         if processes(args.profile) and runtime_up(current):
             code = status(args)
             if current['setup']:
@@ -216,6 +275,8 @@ def main():
     parser.add_argument('--timeout', type=float, default=60, help='Startup timeout in seconds.')
     parser.add_argument('--stop-timeout', type=float, default=300,
                         help='Graceful shutdown timeout in seconds; running Executor Sessions finish their step first.')
+    parser.add_argument('--force', action='store_true',
+                        help='Launch even when the recovery cap is reached; a person decided.')
     parser.add_argument('--respect-stop', action='store_true',
                         help='For monitoring: never start/restart after an intentional stop.')
     args = parser.parse_args()

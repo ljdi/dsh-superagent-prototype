@@ -20,6 +20,7 @@ function sleeper(ignoreInterrupt = false): number {
   sleepers.push(child)
   return child.pid!
 }
+const mainThread = (pid: number, profile = 'superagent') => `${pid} node-MainThread node /opt/my tools/dsh --profile ${profile} --no-open`
 const service = (pid: number, profile = 'superagent') => `${pid} node node /opt/my tools/dsh --profile ${profile} --no-open`
 /** Write active process lines (`pid ucomm args`) for the fake ps binary. Entries prefixed with `after:<pid> ` appear only after that PID exits. */
 const processes = (...lines: string[]) => writeFileSync(join(root, 'ps.txt'), lines.map(line => `${line}\n`).join(''))
@@ -60,6 +61,12 @@ async function answering(state: unknown = READY, always = false): Promise<string
     if (!always && !existsSync(join(root, 'launched'))) { response.writeHead(503).end(); return }
     response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(state))
   })
+  await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve))
+  return `http://127.0.0.1:${(server!.address() as AddressInfo).port}`
+}
+/** Start a mock HTTP server that answers every request with `code` and an empty body. */
+async function refusing(code: number): Promise<string> {
+  server = createServer((_request, response) => { response.writeHead(code).end() })
   await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve))
   return `http://127.0.0.1:${(server!.address() as AddressInfo).port}`
 }
@@ -231,4 +238,48 @@ it('does not signal a process that took the recorded service PID, and keeps a st
   processes(service(sleeper(true)))
   expect(await run('stop', '--stop-timeout', '1')).toMatchObject({ code: 1, stderr: expect.stringContaining('Graceful stop timed out') })
   expect(existsSync(join(control('superagent'), 'manually-stopped'))).toBe(true)
+}, 20_000)
+it('treats a refused probe on a running service as healthy instead of restarting it', async () => {
+  const url = await refusing(401)
+  processes(service(sleeper()))
+  const status = JSON.parse((await run('status', '--url', url)).stdout) as { probe: string }
+  expect(status.probe).toBe('unauthorized')
+  expect(await run('status', '--url', url)).toMatchObject({
+    code: 0, stderr: expect.stringContaining('refused the probe (HTTP 401/403)'),
+  })
+  expect(await run('start', '--url', url, '--timeout', '5')).toMatchObject({ code: 0 })
+  expect(existsSync(join(root, 'tmux.log'))).toBe(false)
+  expect(existsSync(join(control('superagent'), 'launches'))).toBe(false)
+}, 20_000)
+it('still treats a server error as a fault', async () => {
+  const url = await refusing(503)
+  processes(service(sleeper()))
+  expect(await run('status', '--url', url)).toMatchObject({ code: 1 })
+}, 20_000)
+it('refuses to launch past the recovery cap until --force', async () => {
+  const now = Math.floor(Date.now() / 1000)
+  const pid = sleeper()
+  writeFileSync(join(root, 'pane'), `${pid}\n`)
+  started(service(pid))
+  mkdirSync(control('superagent'), { recursive: true })
+  writeFileSync(join(control('superagent'), 'launches'), `${now}\n${now - 1}\n${now - 2}\n`)
+  expect(await run('start', '--url', 'http://127.0.0.1:9', '--timeout', '1')).toMatchObject({
+    code: 3, stderr: expect.stringContaining('Refusing to launch: 3 launches within 10 minutes'),
+  })
+  expect(readFileSync(join(root, 'tmux.log'), 'utf8')).not.toContain('new-session')
+  expect(await run('start', '--force', '--url', 'http://127.0.0.1:9', '--timeout', '1')).toMatchObject({ code: 1 })
+  expect(readFileSync(join(root, 'tmux.log'), 'utf8')).toContain('new-session')
+}, 20_000)
+it('sees a service whose process name is node-MainThread', async () => {
+  const pid = sleeper()
+  processes(mainThread(pid))
+  expect(await status('superagent')).toMatchObject({ pids: [pid] })
+}, 20_000)
+it('judges Node 24 a healthy service while the probe is refused, instead of restarting it', async () => {
+  const url = await refusing(401)
+  const pid = sleeper()
+  processes(mainThread(pid))
+  expect(await run('status', '--url', url)).toMatchObject({ code: 0 })
+  expect(await run('start', '--url', url, '--timeout', '5')).toMatchObject({ code: 0 })
+  expect(existsSync(join(root, 'tmux.log'))).toBe(false)
 }, 20_000)
