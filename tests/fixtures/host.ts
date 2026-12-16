@@ -105,14 +105,25 @@ export function subagentRuntime(agents: Map<string, FakeAgent>) {
     else parent?.steer(ended)
     child.settled.resolve()
   }
+  const descendants = (root: string) => {
+    const found: { id: string; kind: 'child'; parentId: string; activity: 'running' | 'inactive'; depth: number }[] = []
+    const walk = (parent: string, depth: number) => {
+      for (const [id, child] of children) {
+        if (child.parent !== parent) continue
+        found.push({ id, kind: 'child', parentId: parent, activity: child.live ? 'running' : 'inactive', depth })
+        walk(id, depth + 1)
+      }
+    }
+    walk(root, 1)
+    return found
+  }
   const service = {
-    waitForChildren: vi.fn(async (parent: { id: string }) => {
-      const live = [...children.values()].filter(child => child.parent === parent.id && child.live)
-      await Promise.all(live.map(child => child.settled.promise))
+    waitForTreeWork: vi.fn(async (root: { id: string }) => {
+      const live = descendants(root.id).filter(child => child.activity === 'running')
+      await Promise.all(live.map(child => children.get(child.id)!.settled.promise))
       return live.length > 0
     }),
-    listChildren: vi.fn(async (id: string) => [...children].filter(([, child]) => child.parent === id).map(([childId]) => ({ id: childId }))),
-    drainChildren: vi.fn(async (_parent: { id: string }, ids: readonly string[]) => { for (const id of ids) settle(id) }),
+    listDescendants: vi.fn(async (id: string) => descendants(id)),
     drainDescendants: vi.fn(async (parents: readonly { id: string }[]) => {
       for (const parent of parents) {
         closed.add(parent.id)
