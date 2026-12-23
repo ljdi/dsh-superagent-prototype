@@ -92,7 +92,9 @@ export class Commands {
     for (let attempt = 1; ; attempt += 1) {
       try { return await call() }
       catch (error) {
-        if (attempt >= 3 || !/EOF|TLS|socket hang up|timed out/i.test(String(error))) throw error
+        if (attempt >= 4 || !/EOF|TLS|socket hang up|timed out|ECONNRESET|connection reset/i.test(String(error))) throw error
+        // Back off with jitter so concurrent readers do not retry into the same saturated TLS handshake window.
+        await new Promise(resolve => setTimeout(resolve, 400 * 2 ** (attempt - 1) + Math.random() * 200))
       }
     }
   }

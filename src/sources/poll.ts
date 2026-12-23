@@ -19,7 +19,7 @@ export async function pollThreads(ctx: SourceContext, source: string, stopped: (
   skip: (thread: Thread) => boolean = () => false): Promise<void> {
   const pending = ctx.threads.subscribed(source).filter(thread => !skip(thread) && polled(ctx, thread))
   let next = 0
-  // Threads are independent reads; a small pool keeps a large backlog from stretching one poll past its interval (#1521).
+  // Threads are independent reads; a bounded pool keeps a large backlog from stretching one poll past its interval (#1521).
   const worker = async (): Promise<void> => {
     while (!stopped()) {
       const thread = pending[next++]
@@ -33,7 +33,7 @@ export async function pollThreads(ctx: SourceContext, source: string, stopped: (
       }
     }
   }
-  await Promise.all(Array.from({ length: Math.min(6, pending.length) }, worker))
+  await Promise.all(Array.from({ length: Math.min(24, pending.length) }, worker))
 }
 /** Waits `ms` or until `signal` aborts using global `setTimeout` so test fake timers can drive polling loops. */
 export function pause(ms: number, signal: AbortSignal): Promise<void> {
