@@ -119,7 +119,9 @@ scripts/dsh-superagent status
 | 2 | It runs, but a part other than the runtime, such as a Source or a Policy sync (`sync:<source id>`), reports an error; a restart does not fix it |
 | 3 | It runs and waits for setup; a restart does not fix it |
 
-A Source that is still starting counts as normal operation. So does a Feishu bot that setup could not check.
+A Source that is still starting counts as normal operation. So does a Feishu bot that setup could not check. A GitHub
+poll round is bounded by its `pollSeconds`, so its health reports `starting` only while the first round runs; after a
+round ends it reports `ready` (or `error` after the configured consecutive failures), naming the threads it read.
 
 The probe judges health only by explicit failure: a refused credential (HTTP 401/403) means the service answers and the probe lacks a session, so it is not a fault, it is not retried, and it restarts nothing; the JSON under `status` names the verdict as `"probe": "unauthorized"`. A connection error, a timeout or a server error (5xx) is a fault and does not count as health.
 
@@ -232,7 +234,7 @@ A file in `worker-bin` or `worker-gitconfig` that dsh-superagent did not write s
 
 ## Try it
 
-From an allowed GitHub account, open an Issue or post a comment containing `@<agent login> <request>`. Within a polling interval (one minute by default), Overview should show a Ticket. The agent acknowledges the request, works in its own Session and directory, and delivers in the original conversation. For Feishu, mention the bot in a configured chat.
+From an allowed GitHub account, open an Issue or post a comment containing `@<agent login> <request>`. Within a polling interval (one minute by default), Overview should show a Ticket. A GitHub poll round stops at the same interval, so a backlog does not delay the next notification read. The agent acknowledges the request, works in its own Session and directory, and delivers in the original conversation. For Feishu, mention the bot in a configured chat.
 
 ## Upgrade
 

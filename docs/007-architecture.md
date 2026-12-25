@@ -194,6 +194,14 @@ Plugins receive `SourceHost`: the registry and `context(kind)`. The kind itself 
 
 That context supplies deployment and commands, setup readiness (`ready`, `configured`, `problem`), configuration, `receive`, `atomic`, and typed `state`. It also exposes Thread reads and metadata writes, Ticket reads and binding/closure commands, Trigger reads, `notify` through Outbox, and `report` for declared health entries.
 
+The GitHub Source (`src/sources/github.ts`) uses the configured `pollSeconds` as both the start-to-start interval and
+the time bound of one poll round; one second of the interval is held back for cleanup. While a round runs its health
+detail names the subscribed threads read so far and their total. A round that reaches the bound reports `ready` with
+what it read, and the next round resumes the remaining subscribed threads from a rotation offset stored in
+`KV.github.rotation`. Notifications are read at the start of each round, so a request posted while a round is running
+is taken in at the next round, within one polling interval. A round that ends without reaching the bound reports its
+notification count and requested interval as before.
+
 ### DshExecutor
 
 `DshExecutor` (`src/executor/dsh.ts`) provides one Session and directory per Ticket. `start` and `deliver` enqueue `launch` and `delivery` effects. `stop` cancels the turn through `Store.afterCommit`, so a rolled-back end does not stop the worker.

@@ -759,6 +759,30 @@ describe('github source', () => {
     expect(h.health.github).toMatchObject({ state: 'ready', detail: expect.stringContaining('deleted on GitHub: #5, #7, #8') })
     h.store.close()
   })
+  it('bounds a poll round by pollSeconds, shows thread progress, and carries unread threads to the next round', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const h = host()
+      for (const number of [1, 2, 3]) {
+        subscribed(h, { source: 'github', id: String(number) }, { number, isPr: false, title: `#${number} issue` })
+      }
+      vi.spyOn(h.commands, 'run').mockImplementation(async (_program, args) => {
+        const path = args[1]!.replace(/^repos\/acme\/widgets\//, '').split('?')[0]!
+        if (path === 'notifications') return 'HTTP/2.0 200 OK\r\nX-Poll-Interval: 60\r\n\r\n[]'
+        if (path === 'issues/1/comments') return JSON.stringify(args.includes('--slurp') ? [[]] : [])
+        if (path.startsWith('issues/') || path.startsWith('pulls/')) return await new Promise(() => {})
+        return JSON.stringify(args.includes('--slurp') ? [[]] : [])
+      })
+      const running = pollRound(h)
+      await vi.waitFor(() => expect(h.health.github?.detail).toContain('1/3 threads read'))
+      expect(h.health.github).toMatchObject({ state: 'starting', detail: expect.stringContaining('poll in progress') })
+      await vi.advanceTimersByTimeAsync(59_000)
+      await expect(running).resolves.toBe(60)
+      expect(h.health.github).toMatchObject({ state: 'ready', detail: expect.stringContaining('1/3 threads read') })
+      expect(h.store.get('github-thread-rotation')).toBe(1)
+      h.store.close()
+    } finally { vi.useRealTimers() }
+  })
   it('waits for setup, pauses while the Source is off, and counts only consecutive failed polls towards an error', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     try {

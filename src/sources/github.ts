@@ -45,7 +45,8 @@ export const githubKind: SourceKind<GithubConfig> = {
       hint: { zh: '写作 owner/name。这个来源接收这个仓库的通知和讨论；保存时检查智能体账号能否推送到它，然后重启 dsh-superagent。', en: 'Written owner/name. This Source receives the repository\'s notifications and discussion; saving checks that the agent account can push to it, then restarts dsh-superagent.' } },
     { key: 'cli', type: 'text', label: { zh: '智能体的 GitHub CLI', en: 'Agent GitHub CLI' },
       hint: { zh: '命令名或绝对路径，通常是用 GH_CONFIG_DIR 登录智能体账号的 gh 包装脚本。智能体以它登录的账号行事，执行器以 gh 调用它。保存时检查它登录的账号能否推送到仓库，然后重启 dsh-superagent。', en: 'A command name or absolute path, usually a gh wrapper signed in to the agent account through GH_CONFIG_DIR. The agent acts as the account it is signed in to, and the Executor calls it as gh. Saving checks that this account can push to the repository, then restarts dsh-superagent.' } },
-    { key: 'pollSeconds', type: 'number', advanced: true, min: 60, max: 3600, label: { zh: '轮询间隔 / 秒', en: 'Polling interval / seconds' }, hint: { zh: 'GitHub 要求更长间隔时以 GitHub 为准。', en: 'A longer interval requested by GitHub wins.' } },
+    { key: 'pollSeconds', type: 'number', advanced: true, min: 60, max: 3600, label: { zh: '轮询间隔 / 秒', en: 'Polling interval / seconds' },
+      hint: { zh: '两轮开始的间隔，也是单轮读取的时间上限（预留一秒清理）；一轮没读完的线程在下一轮按轮转继续。GitHub 要求更长间隔时以 GitHub 为准。', en: 'The start-to-start interval and the time bound of one round (one second is reserved for cleanup); threads left unread continue in rotation next round. A longer interval requested by GitHub wins.' } },
     { key: 'failuresBeforeError', type: 'number', advanced: true, min: 1, max: 20, label: { zh: '连续失败几次后报告异常', en: 'Failed polls before reporting an error' }, hint: { zh: '单次网络中断会在下一次轮询时自动重试，不必报告。', en: 'A single network interruption is retried on the next poll and need not be reported.' } },
     { key: 'observeIssues', type: 'switch', label: { zh: '接收仓库里的新 Issue', en: 'Receive new Issues in the repository' },
       hint: { zh: '打开后，没有 @ 智能体的新 Issue 也会收到，由策略的接收表决定是否成为候选。从打开的时候开始，不读以前的。', en: 'New Issues that do not mention the agent are received too, and the Policy\'s admission table decides whether they become candidates. Starts when switched on; earlier ones are not read.' } },
@@ -127,6 +128,8 @@ export function pollFailure(failures: number, threshold: number, error: unknown)
 async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
   let interval = 60
   let failures = 0
+  // The first round reports starting with visible progress; every completed, failed or bounded round ends in ready or error.
+  let state: Health['state'] = 'starting'
   await ctx.ready
   // Setup restarts dsh-superagent once it resolves the accounts; until then nothing is polled.
   if (!ctx.configured()) { ctx.report('github', health('paused', 'setupPending')); return }
@@ -134,13 +137,15 @@ async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
     const config = ctx.config<GithubConfig>(SOURCE)
     const started = Date.now()
     try {
-      if (config) interval = await pollRound(ctx, signal)
-      else ctx.report('github', health('paused', 'sourceOff'))
-      failures = 0
+      if (config) { interval = await pollRound(ctx, signal, state); state = 'ready'; failures = 0 }
+      else { ctx.report('github', health('paused', 'sourceOff')); state = 'starting' }
     } catch (error) {
       failures += 1
       const failed = pollFailure(failures, config?.failuresBeforeError ?? 1, error)
-      if (!signal.aborted && failed) ctx.report('github', failed)
+      if (!signal.aborted) {
+        if (failed) { ctx.report('github', failed); state = 'error' }
+        else { ctx.report('github', { state: 'ready', detail: `poll failed; retrying next poll: ${String(error)}`, at: new Date().toISOString() }); state = 'ready' }
+      }
     }
     // The configured interval is the start-to-start cadence; a slow round must not push the next round out by its own duration.
     const period = Math.max(interval, ctx.config<GithubConfig>(SOURCE)?.pollSeconds ?? 60) * 1000
@@ -148,15 +153,19 @@ async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
   }
 }
 interface Round {
-  started: string; signal?: AbortSignal | undefined
+  started: string; signal?: AbortSignal | undefined; deadline?: AbortSignal | undefined
   pulls: Map<number, Promise<Pull>>; read: Set<number>; failures: string[]; dropped: number[]; abandoned: number[]
-  tally: Tally
+  tally: Tally; state: Health['state']; pollSeconds: number; threadsDone: number; threadsTotal: number; nextRotation?: number
+  progress?: (stage: string) => void
 }
-const newRound = (signal?: AbortSignal): Round => ({ started: new Date().toISOString(), signal, pulls: new Map(), read: new Set(),
-  failures: [], dropped: [], abandoned: [], tally: { skipped: 0 } })
-const stopped = (ctx: SourceContext, round: Round): boolean => !!round.signal?.aborted || !ctx.config(SOURCE)
+const newRound = (signal?: AbortSignal, state: Health['state'] = 'starting', pollSeconds = 60, threadsTotal = 0, deadline?: AbortSignal): Round => ({
+  started: new Date().toISOString(), signal, deadline, pulls: new Map(), read: new Set(), failures: [], dropped: [], abandoned: [],
+  tally: { skipped: 0 }, state, pollSeconds, threadsDone: 0, threadsTotal })
+const stopped = (ctx: SourceContext, round: Round): boolean => !!round.signal?.aborted || !!round.deadline?.aborted || !ctx.config(SOURCE)
 export interface Retry { since: string; pr: boolean; failedAt?: string; attempts?: number }
 const RETRY_WINDOW_MS = 24 * 3600_000
+/** Time held back from the configured round budget so cleanup and the next report stay inside the start-to-start interval. */
+const ROUND_MARGIN_MS = 1000
 /** True when GitHub returns HTTP 410 (Gone); HTTP 404 is retried because it can indicate revoked access to a private repository. */
 const deleted = (error: unknown): boolean => error instanceof CliError && error.code === 410
 /** Records a failed read on the Thread and in the round; deleted (410) or abandoned (24h+) threads do not fail the round. */
@@ -219,6 +228,7 @@ async function readStream(ctx: SourceContext, round: Round, id: string, path: st
     if (error instanceof CliError && error.code === 304) return
     throw error
   }
+  if (stopped(ctx, round)) throw new Error('The GitHub Source stopped during the poll')
   const { headers, body } = included(raw)
   const items = validItems(ListedSchema, z.array(z.unknown()).parse(JSON.parse(body)), round.tally)
   const { login } = ctx.deployment.github
@@ -246,16 +256,21 @@ async function readStream(ctx: SourceContext, round: Round, id: string, path: st
   const newest = Math.max(...items.map(item => Date.parse(item.updated_at ?? '')).filter(Number.isFinite))
   const moved = Number.isFinite(newest) ? cursorAt(new Date(newest).toISOString()) : since
   const next = Date.parse(moved) > Date.parse(since) ? moved : since
+  if (stopped(ctx, round)) throw new Error('The GitHub Source stopped during the poll')
   const etag = /^etag:\s*(.+)$/im.exec(headers)?.[1]?.trim()
   // The ETag belongs to this request, which the next round repeats only while the cursor stays unchanged.
   ctx.state.set(name, { since: next, started, ...etag && next === since ? { etag } : {} })
 }
 /** Polls default-branch CI checks, emitting a trigger only when the set of failing checks changes after the initial baseline. */
 async function pollBranchCi(ctx: SourceContext, round: Round): Promise<void> {
+  if (stopped(ctx, round)) return
   const commands = ctx.commands.withSignal(round.signal)
   const { default_branch: branch } = await commands.api(z.looseObject({ default_branch: z.string() }), '')
+  if (stopped(ctx, round)) return
   const head = await commands.api(z.looseObject({ sha: z.string() }), `commits/${encodeURIComponent(branch)}`)
+  if (stopped(ctx, round)) return
   const snapshot = await pullChecks(commands, head.sha, round.tally)
+  if (stopped(ctx, round)) return
   const previous = ctx.state.get(KV.github.branchCi)
   // The first observation after switching on or renaming the default branch establishes the baseline.
   const known = previous?.branch === branch ? previous.failures : undefined
@@ -277,25 +292,68 @@ async function pollBranchCi(ctx: SourceContext, round: Round): Promise<void> {
  * One polling round: notifications, then observed repository streams, then the PRs of open tickets with their CI, then
  * subscribed Threads. Each step and each Issue, PR, or Thread fails independently so all steps run before the round fails.
  * Other read failures (including 404) fail the round toward the error threshold, whereas deleted (410) or abandoned
- * (24h+) threads are recorded only on the thread and in health detail.
+ * (24h+) threads are recorded only on the thread and in health detail. A round stops at the configured `pollSeconds`
+ * bound (one second is reserved for cleanup), reports its thread progress while running, and carries unread threads to
+ * the next round; it never leaves health at `starting` after the first round ends.
  * @returns the polling interval requested by GitHub, in seconds.
  */
-export async function pollRound(ctx: SourceContext, signal?: AbortSignal): Promise<number> {
-  const round = newRound(signal)
-  const notified = await pollNotifications(ctx, round).then(value => ({ value }), (error: unknown) => ({ error }))
-  await pollRepository(ctx, round)
-  await pollTicketPulls(ctx, signal, round)
-  await pollThreads(ctx, signal, round)
-  if ('error' in notified) throw notified.error
-  const { count, interval } = notified.value
-  if (signal?.aborted) return interval
-  if (round.failures.length) throw new Error(`${round.failures.length} GitHub reads failed: ${round.failures.slice(0, 3).join('; ')}`)
+export async function pollRound(ctx: SourceContext, signal?: AbortSignal, state: Health['state'] = 'starting'): Promise<number> {
+  const config = ctx.config<GithubConfig>(SOURCE)
+  const pollSeconds = Math.max(60, config?.pollSeconds ?? 60)
+  const control = new AbortController()
+  const budget = Math.max(0, pollSeconds * 1000 - ROUND_MARGIN_MS)
+  const clock = setTimeout(() => control.abort(), budget)
+  // A caller's signal is linked into the round's commands; the deadline is always checked on the round state, and
+  // the caller's signal aborts in-flight commands when one was supplied.
+  const round = newRound(signal ? AbortSignal.any([signal, control.signal]) : undefined, state, pollSeconds,
+    ctx.threads.subscribed(SOURCE).length, control.signal)
+  const progress = (stage: string) => {
+    if (signal?.aborted || control.signal.aborted || !ctx.config(SOURCE)) return
+    ctx.report('github', { state, detail: `GitHub poll in progress: ${round.threadsDone}/${round.threadsTotal} threads read; ${stage}; round bound ${pollSeconds}s`, at: round.started })
+  }
+  round.progress = progress
+  let interval = pollSeconds
+  let notificationError: unknown
   const named = (numbers: number[]) => [...new Set(numbers)].sort((a, b) => a - b).map(number => `#${number}`).join(', ')
-  const dropped = (round.dropped.length ? `; deleted on GitHub: ${named(round.dropped)}` : '')
-    + (round.abandoned.length ? `; dropped after their reads kept failing: ${named(round.abandoned)}` : '')
-    + (round.tally.skipped ? `; ${round.tally.skipped} unreadable items skipped` : '')
-  ctx.report('github', { state: 'ready', detail: `${count} notifications; next poll ≥ ${interval}s${dropped}`, at: round.started })
-  return interval
+  const work = (async (): Promise<number> => {
+    progress('reading notifications')
+    const notified = await pollNotifications(ctx, round).then(value => ({ value }), (error: unknown) => ({ error }))
+    if ('value' in notified) interval = notified.value.interval
+    else notificationError = notified.error
+    if (!stopped(ctx, round)) progress('reading repository streams')
+    await pollRepository(ctx, round)
+    if (!stopped(ctx, round)) progress('reading ticket pull requests')
+    await pollTicketPulls(ctx, undefined, round)
+    await pollThreads(ctx, undefined, round)
+    if (stopped(ctx, round)) return interval
+    if ('error' in notified) throw notified.error
+    const { count } = notified.value
+    if (round.failures.length) throw new Error(`${round.failures.length} GitHub reads failed: ${round.failures.slice(0, 3).join('; ')}`)
+    const dropped = (round.dropped.length ? `; deleted on GitHub: ${named(round.dropped)}` : '')
+      + (round.abandoned.length ? `; dropped after their reads kept failing: ${named(round.abandoned)}` : '')
+      + (round.tally.skipped ? `; ${round.tally.skipped} unreadable items skipped` : '')
+    ctx.report('github', { state: 'ready', detail: `${count} notifications; next poll ≥ ${interval}s${dropped}`, at: round.started })
+    return interval
+  })()
+  work.catch(() => {})
+  const timed = new Promise<'timeout'>(resolve => {
+    if (control.signal.aborted) resolve('timeout')
+    else control.signal.addEventListener('abort', () => resolve('timeout'), { once: true })
+  })
+  try {
+    const result = await Promise.race([work, timed])
+    if (result === 'timeout') {
+      if (signal?.aborted) return interval
+      if (notificationError !== undefined) throw notificationError
+      if (round.failures.length) throw new Error(`${round.failures.length} GitHub reads failed: ${round.failures.slice(0, 3).join('; ')}`)
+      if (round.nextRotation !== undefined) ctx.state.set(KV.github.rotation, round.nextRotation)
+      ctx.report('github', { state: 'ready', detail: `GitHub poll round stopped at ${pollSeconds}s bound: ${round.threadsDone}/${round.threadsTotal} threads read; next round continues`, at: round.started })
+      return interval
+    }
+    return result
+  } finally {
+    clearTimeout(clock)
+  }
 }
 /** Reads notifications since the cursor and each Issue or PR they name, advancing the cursor atomically with the retry map for failed reads; deleted (410) Issues are dropped once their error is recorded. */
 async function pollNotifications(ctx: SourceContext, round: Round): Promise<{ count: number; interval: number }> {
@@ -341,6 +399,7 @@ async function pollNotifications(ctx: SourceContext, round: Round): Promise<{ co
       delete retries[number]
     }
   }
+  if (stopped(ctx, round)) return { count: notifications.length, interval }
   ctx.atomic(() => { state.set(KV.github.since, cursorAt(round.started)); state.set(KV.github.retries, retries) })
   return { count: notifications.length, interval }
 }
@@ -349,6 +408,7 @@ async function readNotified(ctx: SourceContext, round: Round, number: number, it
   let isPr = item.pr
   if (!isPr) {
     const issue = await ctx.commands.withSignal(round.signal).api(IssueSchema, `issues/${number}`)
+    if (stopped(ctx, round)) throw new Error('The GitHub Source stopped during the poll')
     // `issues/<n>` also returns PRs with `pull_request` set; handle them in the PR branch below.
     isPr = !!issue.pull_request
     if (!isPr) {
@@ -363,6 +423,7 @@ async function readNotified(ctx: SourceContext, round: Round, number: number, it
   }
   if (isPr) {
     const pr = await pull(ctx, round, number)
+    if (stopped(ctx, round)) throw new Error('The GitHub Source stopped during the poll')
     // Emit a PR description trigger for PRs opened since the cursor; its ID is the same as the one produced by the repository PR stream.
     const { login } = ctx.deployment.github
     if (pr.created_at && Date.parse(pr.created_at) >= Date.parse(since) && !sameName(pr.user.login, login)) {
@@ -372,6 +433,7 @@ async function readNotified(ctx: SourceContext, round: Round, number: number, it
     await intakeComments(ctx, { number, isPr: true, url: pr.html_url, prAuthor: pr.user.login }, since, round)
     if (pr.title) nameThread(ctx, number, pr.title)
   }
+  if (stopped(ctx, round)) throw new Error('The GitHub Source stopped during the poll')
   ctx.state.set(KV.github.cursor(number), cursorAt(round.started))
   ctx.threads.patch(`github:${number}`, { pollError: undefined })
 }
@@ -410,6 +472,7 @@ export async function pollTicketPulls(ctx: SourceContext, signal?: AbortSignal, 
     if (stopped(ctx, round)) return
     try {
       const pr = await pull(ctx, round, number)
+      if (stopped(ctx, round)) return
       if (pr.state !== 'closed' && !pr.merged) await pollChecks(ctx, round, number, pr)
     } catch (error) { if (!stopped(ctx, round)) failed(ctx, round, number, error) }
   }
@@ -417,6 +480,7 @@ export async function pollTicketPulls(ctx: SourceContext, signal?: AbortSignal, 
 /** Polls a PR's CI checks; only changes after the first baseline observation become Triggers. */
 async function pollChecks(ctx: SourceContext, round: Round, number: number, pr: Pull): Promise<void> {
   const snapshot = await pullChecks(ctx.commands.withSignal(round.signal), pr.head.sha, round.tally)
+  if (stopped(ctx, round)) return
   const fingerprint = key(JSON.stringify(snapshot))
   const previous = ctx.state.get(KV.github.ci(number))
   if (previous?.fingerprint === fingerprint) return
@@ -431,14 +495,24 @@ function nameThread(ctx: SourceContext, number: number, title: string): void {
 }
 /** Polls subscribed Issue and PR Threads not already read in this round; a deleted (410) Issue is still polled within the horizon (costing one read) and does not fail the round. */
 export async function pollThreads(ctx: SourceContext, signal?: AbortSignal, round = newRound(signal)): Promise<void> {
-  await pollEach(ctx, SOURCE, () => stopped(ctx, round), async thread => {
+  const rotate = ctx.state.get(KV.github.rotation) ?? 0
+  const next = await pollEach(ctx, SOURCE, () => stopped(ctx, round), async thread => {
     try { await pollThread(ctx, round, thread) }
     catch (error) {
       if (stopped(ctx, round)) throw error
       if (deleted(error)) round.dropped.push(Number(thread.ref.id)); else round.failures.push(`${thread.key}: ${String(error)}`)
       throw error
     }
-  }, thread => round.read.has(Number(thread.ref.id)))
+  }, thread => round.read.has(Number(thread.ref.id)), {
+    rotate,
+    onNext: next => { round.nextRotation = next },
+    progress: (done, total) => {
+      round.threadsDone = done
+      round.threadsTotal = total
+      round.progress?.('reading subscribed threads')
+    },
+  })
+  ctx.state.set(KV.github.rotation, next)
 }
 async function pollThread(ctx: SourceContext, round: Round, thread: Thread): Promise<void> {
   // The default branch's CI Thread has no Issue or PR to read; its CI arrives as Triggers.
@@ -448,6 +522,7 @@ async function pollThread(ctx: SourceContext, round: Round, thread: Thread): Pro
   round.read.add(number)
   if (typeof thread.meta.isPr !== 'boolean' || typeof thread.meta.title !== 'string') {
     const issue = await ctx.commands.withSignal(round.signal).api(IssueSchema, `issues/${number}`)
+    if (stopped(ctx, round)) throw new Error('The GitHub Source stopped during the poll')
     ctx.threads.patch(thread.key, { number, isPr: !!issue.pull_request, url: issue.html_url })
     if (issue.title) nameThread(ctx, number, issue.title)
     thread = ctx.threads.get(thread.key) ?? thread
@@ -458,5 +533,6 @@ async function pollThread(ctx: SourceContext, round: Round, thread: Thread): Pro
     const pr = await pull(ctx, round, number)
     await intakeComments(ctx, { number, isPr: true, url: pr.html_url, prAuthor: pr.user.login }, since, round)
   } else await intakeComments(ctx, { number, isPr: false }, since, round)
+  if (stopped(ctx, round)) throw new Error('The GitHub Source stopped during the poll')
   ctx.state.set(checkpoint, cursorAt(round.started))
 }

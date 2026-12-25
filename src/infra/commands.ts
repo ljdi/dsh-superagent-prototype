@@ -92,11 +92,21 @@ export class Commands {
     for (let attempt = 1; ; attempt += 1) {
       try { return await call() }
       catch (error) {
-        if (attempt >= 4 || !/EOF|TLS|socket hang up|timed out|ECONNRESET|connection reset/i.test(String(error))) throw error
+        if (attempt >= 4 || this.signal.aborted || !/EOF|TLS|socket hang up|timed out|ECONNRESET|connection reset/i.test(String(error))) throw error
         // Back off with jitter so concurrent readers do not retry into the same saturated TLS handshake window.
-        await new Promise(resolve => setTimeout(resolve, 400 * 2 ** (attempt - 1) + Math.random() * 200))
+        await this.delay(400 * 2 ** (attempt - 1) + Math.random() * 200)
       }
     }
+  }
+  /** Backoff that ends at once when the poll round's deadline or shutdown aborts the command. */
+  private delay(ms: number): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const aborted = () => { const error = new Error('The operation was aborted'); error.name = 'AbortError'; return error }
+      if (this.signal.aborted) { reject(aborted()); return }
+      const abort = () => { clearTimeout(timer); reject(aborted()) }
+      const timer = setTimeout(() => { this.signal.removeEventListener('abort', abort); resolve() }, ms)
+      this.signal.addEventListener('abort', abort, { once: true })
+    })
   }
   /** Fetches all pages of a GitHub API list within the configured repository, skipping items that fail schema validation. */
   async pages<T>(item: z.ZodType<T>, path: string, tally?: Tally): Promise<T[]> {
